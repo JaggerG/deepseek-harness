@@ -34,6 +34,8 @@ const HOST_METRICS_PATH = 'scripts/scheduled-reports/logs/host_metrics.json'
 const QUANT_PANEL_PATH = 'scripts/quant_panel.json'
 /** 消息面与股票池快照：news_collect.py 出摘要后调用 export_insight_panel.py 刷新。 */
 const INSIGHT_PANEL_PATH = 'scripts/insight_panel.json'
+/** 周期监测快照：export_cycle_panel.py 合并 pig_cycle/coal_cycle 的判定与档位线。 */
+const CYCLE_PANEL_PATH = 'scripts/cycle_panel.json'
 const CHART_HEIGHT = 150
 
 /** Theme tokens ApexCharts needs as concrete colors (it cannot resolve CSS variables). */
@@ -450,6 +452,103 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** 周期监测快照：猪周期与煤炭两路，读 scripts/cycle_panel.json。 */
+type CycleStatus = 'pass' | 'fail' | 'unknown'
+
+interface CycleMark {
+  readonly label: string
+  readonly value: number
+}
+
+/** 档位尺：分位/猪粮比/回撤三个口径共用一条轴向定义。 */
+interface CycleLadder {
+  readonly id: string
+  readonly label: string
+  readonly unit: string
+  readonly min: number
+  readonly max: number
+  readonly value: number | null
+  readonly bands: readonly (readonly [number, number, string])[]
+  readonly marks: readonly CycleMark[]
+}
+
+interface CycleCondition {
+  readonly label: string
+  readonly status: CycleStatus
+  readonly detail: string
+}
+
+interface CycleTier {
+  readonly id: string
+  readonly name: string
+  readonly amount: number
+  readonly filled: boolean
+  readonly conditions: readonly CycleCondition[]
+}
+
+interface CycleReadout {
+  readonly label: string
+  readonly value: number | null
+  readonly unit: string
+}
+
+interface CycleIndicator {
+  readonly id: string
+  readonly label: string
+  readonly value: number | null
+  readonly unit: string
+  readonly asOf: string
+  readonly momPct: number | null
+  readonly fresh: boolean
+}
+
+interface CyclePoint {
+  readonly date: string
+  readonly close: number
+}
+
+interface CycleLevel {
+  readonly id: string
+  readonly label: string
+  readonly price: number
+}
+
+interface CycleChartData {
+  readonly series: readonly CyclePoint[]
+  readonly ma60: readonly CyclePoint[]
+  readonly levels: readonly CycleLevel[]
+}
+
+interface CycleTrack {
+  readonly id: string
+  readonly name: string
+  readonly icon: string
+  readonly code: string
+  readonly instrument: string
+  readonly cycle: string
+  readonly cert: number
+  readonly asOf: string
+  readonly price: number | null
+  readonly capital: { readonly total: number; readonly cap: number; readonly capPct: number }
+  readonly readouts: readonly CycleReadout[]
+  readonly ladders: readonly CycleLadder[]
+  readonly chart: CycleChartData | undefined
+  readonly tiers: readonly CycleTier[]
+  readonly sells: readonly CycleCondition[]
+  readonly indicators: readonly CycleIndicator[]
+  readonly verdict: { readonly side: 'buy' | 'sell' | 'none'; readonly title: string }
+}
+
+interface CycleSnapshot {
+  readonly asOf: string
+  readonly source: string
+  readonly gate: { readonly frozen: boolean; readonly note: string }
+  readonly tracks: readonly CycleTrack[]
+}
+
+type CycleState = { status: 'loading' } | { status: 'ready'; snapshot: CycleSnapshot }
+  | { status: 'missing' } | { status: 'error' } | { status: 'invalid' }
+
 /** Validate the exported fund panel at the workspace boundary. */
 function parseFundSnapshot(text: string): FundSnapshot {
   const root: unknown = JSON.parse(text)
@@ -846,6 +945,155 @@ async function loadInsightState(
   }
   try {
     return { status: 'ready', snapshot: parseInsightSnapshot(new TextDecoder().decode(result.value.data)) }
+  } catch {
+    return { status: 'invalid' }
+  }
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function parseCycleCondition(raw: unknown): CycleCondition {
+  if (!isRecord(raw) || typeof raw.label !== 'string') throw new Error('Invalid cycle condition')
+  const status: CycleStatus = raw.status === 'pass' || raw.status === 'fail' ? raw.status : 'unknown'
+  return { label: raw.label, status, detail: typeof raw.detail === 'string' ? raw.detail : '' }
+}
+
+function parseCyclePoints(raw: unknown, field: 'close' | 'value'): CyclePoint[] {
+  if (!Array.isArray(raw)) return []
+  const points: CyclePoint[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.date !== 'string') throw new Error('Invalid cycle point')
+    const value = numberOrNull(item[field])
+    if (value !== null) points.push({ date: item.date, close: value })
+  }
+  return points
+}
+
+function parseCycleChart(raw: unknown): CycleChartData | undefined {
+  if (!isRecord(raw)) return undefined
+  const series = parseCyclePoints(raw.series, 'close')
+  if (series.length < 2) return undefined
+  const levels: CycleLevel[] = Array.isArray(raw.levels) ? raw.levels.map((item) => {
+    if (!isRecord(item) || typeof item.label !== 'string') throw new Error('Invalid cycle level')
+    const price = numberOrNull(item.price)
+    if (price === null) throw new Error('Invalid cycle level price')
+    return { id: typeof item.id === 'string' ? item.id : item.label, label: item.label, price }
+  }) : []
+  return { series, ma60: parseCyclePoints(raw.ma60, 'value'), levels }
+}
+
+function parseCycleLadder(raw: unknown): CycleLadder {
+  if (!isRecord(raw) || typeof raw.label !== 'string'
+    || typeof raw.min !== 'number' || typeof raw.max !== 'number') {
+    throw new Error('Invalid cycle ladder')
+  }
+  const bands = Array.isArray(raw.bands) ? raw.bands.flatMap((band): [number, number, string][] => {
+    if (!Array.isArray(band) || band.length < 3) return []
+    const [from, to, tone] = band
+    if (typeof from !== 'number' || typeof to !== 'number' || typeof tone !== 'string') return []
+    return [[from, to, tone]]
+  }) : []
+  const marks = Array.isArray(raw.marks) ? raw.marks.flatMap((mark): CycleMark[] => {
+    if (!isRecord(mark) || typeof mark.label !== 'string' || typeof mark.value !== 'number') return []
+    return [{ label: mark.label, value: mark.value }]
+  }) : []
+  return {
+    id: typeof raw.id === 'string' ? raw.id : raw.label,
+    label: raw.label,
+    unit: typeof raw.unit === 'string' ? raw.unit : '',
+    min: raw.min,
+    max: raw.max,
+    value: numberOrNull(raw.value),
+    bands,
+    marks,
+  }
+}
+
+function parseCycleTrack(raw: unknown): CycleTrack {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') {
+    throw new Error('Invalid cycle track')
+  }
+  const capital = isRecord(raw.capital) ? raw.capital : {}
+  const verdict = isRecord(raw.verdict) ? raw.verdict : {}
+  const side: 'buy' | 'sell' | 'none' = verdict.side === 'buy' || verdict.side === 'sell'
+    ? verdict.side : 'none'
+  return {
+    id: raw.id,
+    name: raw.name,
+    icon: typeof raw.icon === 'string' ? raw.icon : '',
+    code: typeof raw.code === 'string' ? raw.code : '',
+    instrument: typeof raw.instrument === 'string' ? raw.instrument : '',
+    cycle: typeof raw.cycle === 'string' ? raw.cycle : '',
+    cert: numberOr(raw.cert, 0),
+    asOf: typeof raw.as_of === 'string' ? raw.as_of : '',
+    price: numberOrNull(raw.price),
+    capital: {
+      total: numberOr(capital.total, 0),
+      cap: numberOr(capital.cap, 0),
+      capPct: numberOr(capital.cap_pct, 0),
+    },
+    readouts: Array.isArray(raw.readouts) ? raw.readouts.flatMap((item): CycleReadout[] => {
+      if (!isRecord(item) || typeof item.label !== 'string') return []
+      return [{ label: item.label, value: numberOrNull(item.value), unit: typeof item.unit === 'string' ? item.unit : '' }]
+    }) : [],
+    ladders: Array.isArray(raw.ladders) ? raw.ladders.map(parseCycleLadder) : [],
+    chart: parseCycleChart(raw.chart),
+    tiers: Array.isArray(raw.tiers) ? raw.tiers.map((item) => {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string') {
+        throw new Error('Invalid cycle tier')
+      }
+      return {
+        id: item.id,
+        name: item.name,
+        amount: numberOr(item.amount, 0),
+        filled: item.filled === true,
+        conditions: Array.isArray(item.conditions) ? item.conditions.map(parseCycleCondition) : [],
+      }
+    }) : [],
+    sells: Array.isArray(raw.sells) ? raw.sells.map(parseCycleCondition) : [],
+    indicators: Array.isArray(raw.indicators) ? raw.indicators.flatMap((item): CycleIndicator[] => {
+      if (!isRecord(item) || typeof item.label !== 'string') return []
+      return [{
+        id: typeof item.id === 'string' ? item.id : item.label,
+        label: item.label,
+        value: numberOrNull(item.value),
+        unit: typeof item.unit === 'string' ? item.unit : '',
+        asOf: typeof item.as_of === 'string' ? item.as_of : '',
+        momPct: numberOrNull(item.mom_pct),
+        fresh: item.fresh === true,
+      }]
+    }) : [],
+    verdict: { side, title: typeof verdict.title === 'string' ? verdict.title : '' },
+  }
+}
+
+/** Validate the cycle snapshot exported by scripts/export_cycle_panel.py. */
+function parseCycleSnapshot(text: string): CycleSnapshot {
+  const root: unknown = JSON.parse(text)
+  if (!isRecord(root) || !Array.isArray(root.tracks)) throw new Error('Invalid cycle-panel root')
+  const gate = isRecord(root.gate) ? root.gate : {}
+  return {
+    asOf: typeof root.as_of === 'string' ? root.as_of : '',
+    source: typeof root.source === 'string' ? root.source : '',
+    gate: { frozen: gate.frozen === true, note: typeof gate.note === 'string' ? gate.note : '' },
+    tracks: root.tracks.map(parseCycleTrack),
+  }
+}
+
+async function loadCycleState(
+  sessionId: SessionId,
+  readFile: ClientRemote['workspaceFiles']['readBytes'],
+  signal: AbortSignal,
+): Promise<CycleState> {
+  const result = await readFile(sessionId, CYCLE_PANEL_PATH, {}, signal)
+  if (!result.ok) {
+    if (result.error.code === 'workspace-file/not-found') return { status: 'missing' }
+    throw new Error(result.error.message)
+  }
+  try {
+    return { status: 'ready', snapshot: parseCycleSnapshot(new TextDecoder().decode(result.value.data)) }
   } catch {
     return { status: 'invalid' }
   }
@@ -1812,6 +2060,301 @@ function HostStat({ label, value, detail, percent, tone }: {
   )
 }
 
+/** 价格刻度：期货万元级取整、ETF 保留两位。 */
+function formatPrice(value: number): string {
+  return Math.abs(value) >= 1000 ? value.toFixed(0) : value.toFixed(2)
+}
+
+function formatReadoutValue(value: number | null, unit: string): string {
+  if (value === null) return '—'
+  if (unit === '%') return `${Math.abs(value) >= 100 ? value.toFixed(0) : value.toFixed(1)}%`
+  return unit === '' ? formatPrice(value) : `${formatPrice(value)} ${unit}`
+}
+
+function cycleStatusMark(status: CycleStatus): string {
+  return status === 'pass' ? '✅' : status === 'fail' ? '❌' : '❔'
+}
+
+/** 档位尺：分位轴上标出各档位置与冷热区。 */
+function CycleLadderChart({ ladder, palette }: {
+  ladder: CycleLadder
+  palette: ChartPalette
+}): ReactNode {
+  const options = useMemo<ApexOptions>(() => {
+    const bandColors: Record<string, string> = {
+      cold: palette.business,
+      cool: palette.business,
+      mid: palette.muted,
+      warm: palette.warning,
+      hot: palette.error,
+    }
+    return {
+      chart: {
+        type: 'bar',
+        sparkline: { enabled: true },
+        toolbar: { show: false },
+        animations: { enabled: false },
+        parentHeightOffset: 0,
+      },
+      plotOptions: {
+        bar: {
+          horizontal: true,
+          barHeight: '46%',
+          borderRadius: 3,
+          colors: { backgroundBarColors: [palette.border], backgroundBarOpacity: 0.55 },
+        },
+      },
+      colors: [palette.business],
+      dataLabels: { enabled: false },
+      legend: { show: false },
+      tooltip: { enabled: false },
+      grid: { show: false, padding: { left: 0, right: 0, top: -8, bottom: -8 } },
+      xaxis: {
+        min: ladder.min,
+        max: ladder.max,
+        labels: { show: false },
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+      },
+      yaxis: { labels: { show: false } },
+      annotations: {
+        xaxis: [
+          ...ladder.bands.map(band => ({
+            x: band[0],
+            x2: band[1],
+            fillColor: bandColors[band[2]] ?? palette.muted,
+            opacity: 0.09,
+            borderWidth: 0,
+          })),
+          ...ladder.marks.map(mark => ({
+            x: mark.value,
+            borderColor: palette.textMuted,
+            strokeDashArray: 3,
+            width: 1,
+          })),
+          ...(ladder.value === null ? [] : [{
+            x: ladder.value,
+            borderColor: palette.business,
+            width: 2,
+          }]),
+        ],
+      },
+    }
+  }, [ladder, palette])
+  return (
+    <Chart type="bar" height={44} options={options}
+      series={[{ name: ladder.label, data: [ladder.value ?? ladder.min] }]} />
+  )
+}
+
+/** 价格走势 + MA60 + 各档买卖价（虚线）。 */
+function CyclePriceChart({ chart, palette, t }: {
+  chart: CycleChartData
+  palette: ChartPalette
+  t: TranslateNS<typeof NS>
+}): ReactNode {
+  const first = chart.series[0]
+  const last = chart.series[chart.series.length - 1]
+  const spanDays = first === undefined || last === undefined
+    ? 0
+    : (toTimestamp(last.date) - toTimestamp(first.date)) / DAY_MS
+  const options = useMemo<ApexOptions>(() => {
+    const values = [
+      ...chart.series.map(point => point.close),
+      ...chart.ma60.map(point => point.close),
+      ...chart.levels.map(level => level.price),
+    ]
+    const low = values.length > 0 ? Math.min(...values) : 0
+    const high = values.length > 0 ? Math.max(...values) : 1
+    const span = high - low || high * 0.01 || 1
+    const toneOf = (id: string): string => (id.startsWith('sell') ? palette.error : palette.success)
+    return {
+      chart: {
+        type: 'line',
+        height: 150,
+        toolbar: { show: false },
+        zoom: { enabled: false },
+        animations: { enabled: false },
+        parentHeightOffset: 0,
+        fontFamily: 'inherit',
+        redrawOnParentResize: true,
+      },
+      colors: [palette.business, palette.muted],
+      stroke: { curve: 'straight', width: [1.3, 1], dashArray: [0, 4] },
+      markers: { size: 0, hover: { size: 3 } },
+      dataLabels: { enabled: false },
+      legend: { show: false },
+      grid: { show: false, padding: { left: 4, right: 10, top: 8, bottom: 0 } },
+      xaxis: {
+        type: 'datetime',
+        tickAmount: 4,
+        axisBorder: { show: true, color: palette.border },
+        axisTicks: { show: false },
+        labels: {
+          datetimeUTC: false,
+          style: { colors: palette.textMuted, fontSize: '8px' },
+          formatter: (value: string, timestamp?: number) => formatAxisLabel(value, timestamp, spanDays),
+        },
+      },
+      yaxis: {
+        min: low - span * 0.08,
+        max: high + span * 0.08,
+        tickAmount: 3,
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+        labels: {
+          style: { colors: palette.textMuted, fontSize: '8px' },
+          formatter: (value: number) => formatPrice(value),
+        },
+      },
+      tooltip: {
+        x: { format: 'yyyy-MM-dd', formatter: (value: string | number) => formatTooltipDate(value) },
+        y: { formatter: value => formatPrice(value ?? 0) },
+      },
+      annotations: {
+        yaxis: chart.levels.map(level => ({
+          y: level.price,
+          borderColor: toneOf(level.id),
+          strokeDashArray: 4,
+          width: 1,
+          label: {
+            text: `${level.label} ${formatPrice(level.price)}`,
+            position: 'left',
+            textAnchor: 'start',
+            borderWidth: 0,
+            offsetX: 6,
+            style: { background: 'transparent', color: toneOf(level.id), fontSize: '9px' },
+          },
+        })),
+      },
+    }
+  }, [chart, palette, spanDays])
+  return (
+    <Chart type="line" height={150} options={options} series={[
+      {
+        name: t('cycle.price'),
+        data: chart.series.map(point => ({ x: toTimestamp(point.date), y: point.close })),
+      },
+      {
+        name: t('cycle.ma60'),
+        data: chart.ma60.map(point => ({ x: toTimestamp(point.date), y: point.close })),
+      },
+    ]} />
+  )
+}
+
+/** 单个赛道的周期卡：读数 → 档位尺 → 价格档位线 → 三档条件 → 卖出线 → 物理指标。 */
+function CycleCard({ track, gate, t }: {
+  track: CycleTrack
+  gate: CycleSnapshot['gate']
+  t: TranslateNS<typeof NS>
+}): ReactNode {
+  const container = useRef<HTMLDivElement>(null)
+  const palette = useChartPalette(container)
+  const toneOf = (status: CycleStatus): string => (status === 'pass' ? css.toneBusiness
+    : status === 'fail' ? css.toneMuted : css.toneWarning) ?? ''
+  return (
+    <div ref={container} className={css.cycleBody}>
+      <div className={css.cycleReadouts}>
+        {track.readouts.map(readout => (
+          <div key={readout.label} className={css.cycleReadout}>
+            <span>{readout.label}</span>
+            <strong>{formatReadoutValue(readout.value, readout.unit)}</strong>
+          </div>
+        ))}
+      </div>
+
+      <div className={css.cycleLadders}>
+        {track.ladders.map(ladder => (
+          <div key={ladder.id} className={css.cycleLadder}>
+            <div className={css.cycleLadderHead}>
+              <span>{ladder.label}</span>
+              <strong>{ladder.value === null ? '—' : formatReadoutValue(ladder.value, ladder.unit)}</strong>
+              <span className={css.cycleLadderRange}>{ladder.min} ~ {ladder.max}{ladder.unit}</span>
+            </div>
+            <CycleLadderChart ladder={ladder} palette={palette} />
+            <div className={css.cycleMarks}>
+              {ladder.marks.map(mark => (
+                <span key={`${mark.label}-${mark.value}`}>{mark.label} {mark.value}{ladder.unit}</span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {track.chart !== undefined && (
+        <div className={css.cycleChart}>
+          <div className={css.cycleChartHead}>
+            <span>{t('cycle.chartTitle')}</span>
+            <span className={css.cycleChartHint}>{t('cycle.chartHint')}</span>
+          </div>
+          <CyclePriceChart chart={track.chart} palette={palette} t={t} />
+        </div>
+      )}
+
+      <ul className={css.cycleTiers}>
+        {track.tiers.map(tier => (
+          <li key={tier.id} className={css.cycleTier}>
+            <div className={css.cycleTierHead}>
+              <strong>{tier.id} · {tier.name}</strong>
+              <span className={css.cycleTierAmount}>{t('cycle.tierAmount', { amount: formatNumber(tier.amount) })}</span>
+              <span className={tier.filled ? css.toneSuccess : css.toneMuted}>
+                {tier.filled ? t('cycle.tierFilled') : t('cycle.tierPending')}
+              </span>
+            </div>
+            <div className={css.cycleConds}>
+              {tier.conditions.map(condition => (
+                <span key={condition.label} title={condition.detail}
+                  className={`${css.cycleCond} ${toneOf(condition.status)}`}>
+                  {cycleStatusMark(condition.status)} {condition.label}
+                </span>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      <div className={css.cycleBlock}>
+        <span className={css.cycleBlockTitle}>{t('cycle.sellTitle')}</span>
+        <div className={css.cycleConds}>
+          {track.sells.map(sell => (
+            <span key={sell.label} title={sell.detail} className={`${css.cycleCond} ${toneOf(sell.status)}`}>
+              {cycleStatusMark(sell.status)} {sell.label}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <div className={css.cycleBlock}>
+        <span className={css.cycleBlockTitle}>{t('cycle.indicatorTitle')}</span>
+        <ul className={css.cycleIndicators}>
+          {track.indicators.map(indicator => (
+            <li key={indicator.id}>
+              <span>{indicator.label}</span>
+              <strong>{formatReadoutValue(indicator.value, indicator.unit)}</strong>
+              <span className={css.cycleIndicatorMeta}>
+                {indicator.asOf}
+                {indicator.momPct !== null && ` · ${indicator.momPct >= 0 ? '+' : ''}${indicator.momPct.toFixed(2)}%`}
+                {!indicator.fresh && ` · ${t('cycle.stale')}`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <p className={css.footnote}>
+        {t('cycle.capital', {
+          cap: formatNumber(track.capital.cap),
+          pct: track.capital.capPct,
+          total: formatNumber(track.capital.total),
+        })}
+        {' · '}
+        {gate.frozen ? t('cycle.gateFrozen') : t('cycle.gateOpen')}
+      </p>
+    </div>
+  )
+}
+
 /** Workspace, Session, scheduled-task, and background-job status page. */
 export function Dashboard({ sessionId, readFile, t }: DashboardProps): ReactNode {
   const [reload, setReload] = useState(0)
@@ -1819,6 +2362,7 @@ export function Dashboard({ sessionId, readFile, t }: DashboardProps): ReactNode
   const [hostState, setHostState] = useState<HostState>({ status: 'loading' })
   const [quantState, setQuantState] = useState<QuantState>({ status: 'loading' })
   const [insightState, setInsightState] = useState<InsightState>({ status: 'loading' })
+  const [cycleState, setCycleState] = useState<CycleState>({ status: 'loading' })
   const [selectedFund, setSelectedFund] = useState('')
 
   useEffect(() => {
@@ -1881,6 +2425,21 @@ export function Dashboard({ sessionId, readFile, t }: DashboardProps): ReactNode
     }
   }, [sessionId, readFile, reload])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    setCycleState({ status: 'loading' })
+    void loadCycleState(sessionId, readFile, controller.signal).then((next) => {
+      if (active) setCycleState(next)
+    }).catch(() => {
+      if (active && !controller.signal.aborted) setCycleState({ status: 'error' })
+    })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [sessionId, readFile, reload])
+
   const host = hostState.status === 'ready' ? hostState.metrics : undefined
   const hostTone = (percent: number): string => (
     percent >= 85 ? (css.toneError ?? '') : percent >= 70 ? (css.toneWarning ?? '') : (css.toneBusiness ?? '')
@@ -1889,6 +2448,7 @@ export function Dashboard({ sessionId, readFile, t }: DashboardProps): ReactNode
   const fundSnapshot = fundState.status === 'ready' ? fundState.snapshot : undefined
   const quantSnapshot = quantState.status === 'ready' ? quantState.snapshot : undefined
   const insightSnapshot = insightState.status === 'ready' ? insightState.snapshot : undefined
+  const cycleSnapshot = cycleState.status === 'ready' ? cycleState.snapshot : undefined
   const sims = quantSnapshot?.sims ?? []
   const simAsOf = sims.reduce((latest, sim) => (sim.asOf > latest ? sim.asOf : latest), '')
   const simHasSeries = sims.some(sim => sim.series.length > 1)
@@ -2053,6 +2613,59 @@ export function Dashboard({ sessionId, readFile, t }: DashboardProps): ReactNode
           )}
         </section>
       </div>
+
+      {cycleSnapshot === undefined && (
+        <section className={`${css.card} ${css.cycleNotice}`} data-cycle-panel>
+          <div className={css.sectionHeader}>
+            <div>
+              <h2>{t('cycle.title')}</h2>
+              <p>{t('cycle.subtitle', { date: '—' })}</p>
+            </div>
+          </div>
+          {cycleState.status === 'loading' && <p className={css.emptyBlock}>{t('cycle.loading')}</p>}
+          {(cycleState.status === 'missing' || cycleState.status === 'error' || cycleState.status === 'invalid') && (
+            <div className={css.emptyBlock}>
+              <p>{t(cycleState.status === 'missing' ? 'cycle.missing'
+                : cycleState.status === 'invalid' ? 'cycle.invalid' : 'cycle.error')}</p>
+              <button type="button" className={css.retry} onClick={() => { setReload(value => value + 1) }}>
+                {t('cycle.retry')}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {cycleSnapshot?.tracks.map(track => {
+        const verdictTone = track.verdict.side === 'buy' ? css.toneSuccess
+          : track.verdict.side === 'sell' ? css.toneError : css.toneMuted
+        const verdictLabel = track.verdict.side === 'buy' ? t('cycle.verdictBuy')
+          : track.verdict.side === 'sell' ? t('cycle.verdictSell') : t('cycle.verdictNone')
+        return (
+          <section key={track.id} className={`${css.card} ${css.cycleCard}`} data-cycle={track.id}>
+            <div className={css.sectionHeader}>
+              <div>
+                <h2>
+                  <span aria-hidden="true">{track.icon}</span> {track.name}
+                  <span className={css.cycleCode}>{track.code} {track.instrument}</span>
+                </h2>
+                <p>
+                  {track.cycle}
+                  {track.cycle !== '' ? ' · ' : ''}
+                  {t('cycle.subtitle', { date: track.asOf })}
+                </p>
+              </div>
+              <span className={`${css.cycleVerdict} ${verdictTone}`} title={track.verdict.title}>
+                {verdictLabel}
+              </span>
+            </div>
+            <CycleCard track={track} gate={cycleSnapshot.gate} t={t} />
+            <p className={css.footnote}>{t('cycle.note')}</p>
+            {cycleSnapshot.source !== '' && (
+              <p className={css.footnote}>{t('cycle.source', { source: cycleSnapshot.source })}</p>
+            )}
+          </section>
+        )
+      })}
 
       <section className={`${css.card} ${css.insightCard}`} data-news-panel>
         <div className={css.sectionHeader}>

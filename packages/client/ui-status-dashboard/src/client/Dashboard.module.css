@@ -1541,3 +1541,211 @@
     transform: scale(0.995);
   }
 }
+
+/* 周期监测：猪周期 / 煤炭两块并排（各占 4 列），窄屏由 .page 的栅格自动堆叠。 */
+.page > .cycleCard,
+.page > .cycleNotice {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cycleNotice {
+  grid-column: 1 / -1;
+}
+
+.cycleBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cycleCode {
+  margin-left: 8px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.cycleVerdict {
+  flex: none;
+  padding: 2px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.cycleReadouts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cycleReadout {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.cycleReadout strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleLadders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cycleLadder {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cycleLadderHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.cycleLadderHead strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleLadderRange {
+  margin-left: auto;
+  font-size: 10px;
+}
+
+.cycleMarks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleChart {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cycleChartHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+
+.cycleChartHint {
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+}
+
+.cycleTiers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cycleTier {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cycleTierHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.cycleTierHead strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cycleTierHead > :last-child {
+  margin-left: auto;
+}
+
+.cycleTierAmount {
+  color: var(--dsw-alias-label-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleConds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cycleCond {
+  padding: 1px 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.cycleBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cycleBlockTitle {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.cycleIndicators {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+}
+
+.cycleIndicators li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.cycleIndicators strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleIndicatorMeta {
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+}
+
+@media (max-width: 759px) {
+  .cycleReadouts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
